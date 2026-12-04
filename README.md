@@ -2,7 +2,7 @@
 
 ## Running
 
-Requires Python 3 or a way to serve a basic html page locally, a web browser, and an internet connection (D3 v7 is loaded from d3js.org).
+Requires Python 3 or a way to serve a basic html page locally, a web browser, and an internet connection (D3 v7 is loaded from d3js.org). Or, you can simply view it on [GitHub Pages](https://mtgambeloak.github.io/dataviz-a3/)!
 
 From the folder containing this README:
 
