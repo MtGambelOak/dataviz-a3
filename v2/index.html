@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>V2</title>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 20px 0 8px 20px; }
+  .legend text { font-size: 13px; }
+  #controls { margin-top: 10px; display: flex; align-items: center; gap: 12px; }
+  #slider { width: 500px; }
+</style>
+</head>
+<body>
+<div id="chart"></div>
+<div id="controls">
+  <label for="slider">Month:</label>
+  <input id="slider" type="range" min="0" max="11" step="1" value="0">
+  <span id="monthLabel"></span>
+</div>
+<script>
+const seeds = ["Association_football", "Basketball", "Tennis", "Baseball", "Cricket", "Ice_hockey", "Golf"];
+// fill the window to the right edge
+const width = Math.max(1100, document.documentElement.clientWidth - 20), height = 700;
+const year = 2025;
+const monthKeys = d3.range(1, 13).map(m => `${year}-${String(m).padStart(2, "0")}`);
+const monthNames = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+
+Promise.all([
+  d3.csv(`../data/topics_${year}.csv`),
+  d3.csv(`../data/edges_${year}.csv`),
+  d3.csv(`../data/activity_${year}.csv`)
+]).then(([topics, edgeRows, activityRows]) => {
+  // fixed topics across the year
+  const nodes = topics.map(d => ({id: d.page, category: d.category, activity: +d.activity}));
+  const categoryOf = new Map(nodes.map(d => [d.id, d.category]));
+  const edgesByMonth = d3.group(edgeRows, d => d.month);
+  const linksFor = key => (edgesByMonth.get(key) || []).map(d => ({source: d.prev, target: d.curr, n: +d.n}));
+
+  const color = d3.scaleOrdinal().domain(seeds).range(d3.schemeTableau10);
+  const svg = d3.select("#chart").append("svg").attr("width", width).attr("height", height);
+
+  // one ellipse "super node" per category, arranged around the center
+  const rx = 130, ry = 90;
+  const hubs = seeds.map((c, i) => {
+    const a = i / seeds.length * 2 * Math.PI;
+    return {id: c, x: 480 + 340 * Math.sin(a), y: height / 2 - 255 * Math.cos(a)};
+  });
+  const hub = new Map(hubs.map(h => [h.id, h]));
+
+  // cross-category pull between super nodes, from the whole year's links
+  const pairs = new Map();
+  new Set(edgeRows.map(d => d.prev + "|" + d.curr)).forEach(k => {
+    const [p, c] = k.split("|");
+    const a = categoryOf.get(p), b = categoryOf.get(c);
+    if (a === b) return;
+    const key = [a, b].sort().join("|");
+    pairs.set(key, (pairs.get(key) || 0) + 1);
+  });
+  const maxPair = d3.max(pairs.values()) || 1;
+  const hubLinks = Array.from(pairs, ([k, n]) => { const [a, b] = k.split("|"); return {source: a, target: b, w: n / maxPair}; });
+
+  // zoomable/pannable, unbounded view
+  const view = svg.append("g");
+  const ellipse = view.append("g").selectAll("ellipse").data(hubs).join("ellipse")
+    .attr("rx", rx).attr("ry", ry)
+    .attr("fill", h => color(h.id)).attr("fill-opacity", 0.12).attr("stroke", h => color(h.id)).attr("stroke-width", 2);
+  svg.call(d3.zoom().scaleExtent([0.1, 8]).on("zoom", e => view.attr("transform", e.transform)));
+
+  // size = yearly activity (area), thickness = monthly clicks (one scale for all months)
+  const radius = d3.scaleSqrt().domain([0, d3.max(nodes, d => d.activity)]).range([3, 18]);
+  const thickness = d3.scaleLinear().domain(d3.extent(edgeRows, d => +d.n)).range([0.5, 8]);
+
+  const linkG = view.append("g").attr("stroke", "#999").attr("stroke-opacity", 0.5);
+  let link = linkG.selectAll("line");
+
+  const node = view.append("g").selectAll("circle").data(nodes).join("circle")
+    .attr("r", d => radius(d.activity))
+    .attr("fill", d => color(d.category))
+    .attr("stroke", "#fff").attr("stroke-width", 1)
+    .call(d3.drag()
+      .on("start", (e, d) => { if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+      .on("drag", (e, d) => { d.fx = e.x; d.fy = e.y; })
+      .on("end", (e, d) => { if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; }));
+
+  // popup + nearest-node snapping (Voronoi/Delaunay nearest site)
+  const tip = view.append("g").style("display", "none").style("pointer-events", "none");
+  const tr = tip.append("rect").attr("fill", "white").attr("stroke", "#333").attr("rx", 3).attr("height", 22);
+  const tt = tip.append("text").attr("font-size", 12).attr("x", 6).attr("y", 15);
+  let delaunay = d3.Delaunay.from(nodes, d => d.x, d => d.y);
+  let hovered = null;
+  const baseR = d => radius(d.activity);
+  function showTip() {
+    node.attr("r", d => d === hovered ? baseR(d) + 3 : baseR(d));
+    if (!hovered) { tip.style("display", "none"); return; }
+    tip.style("display", null);
+    tt.text(hovered.id.replace(/_/g, " "));
+    const w = tt.node().getBBox().width + 12;
+    tr.attr("width", w);
+    tip.attr("transform", `translate(${hovered.x - w / 2},${hovered.y - baseR(hovered) - 29})`);
+  }
+  svg.on("mousemove", e => {
+    const [px, py] = d3.pointer(e, view.node());
+    hovered = nodes[delaunay.find(px, py)];
+    showTip();
+  }).on("mouseleave", () => { hovered = null; showTip(); });
+
+  // squishy boundary: pushes nodes back toward their ellipse in proportion to how far outside they are
+  function softBoundary() {
+    nodes.forEach(d => {
+      const h = hub.get(d.category);
+      const dx = d.x - h.x, dy = d.y - h.y;
+      const q = Math.sqrt((dx / rx) ** 2 + (dy / ry) ** 2);
+      if (q > 1) {
+        const k = (1 - 1 / q) * 0.1;
+        d.vx -= dx * k;
+        d.vy -= dy * k;
+      }
+    });
+  }
+
+  // the super nodes move too, pulled together by cross-category links
+  d3.forceSimulation(hubs)
+    .force("link", d3.forceLink(hubLinks).id(h => h.id).distance(340).strength(l => 0.05 + 0.4 * l.w))
+    .force("charge", d3.forceManyBody().strength(-3000))
+    .force("center", d3.forceCenter(480, height / 2))
+    .on("tick", () => ellipse.attr("cx", h => h.x).attr("cy", h => h.y));
+
+  nodes.forEach(d => {
+    const h = hub.get(d.category);
+    d.x = h.x + (Math.random() - 0.5) * rx;
+    d.y = h.y + (Math.random() - 0.5) * ry;
+  });
+
+  const sim = d3.forceSimulation(nodes)
+    .force("link", d3.forceLink([]).id(d => d.id).distance(40).strength(l => l.source.category === l.target.category ? 0.5 : 0.05))
+    .force("charge", d3.forceManyBody().strength(-40))
+    .force("collide", d3.forceCollide(d => radius(d.activity) + 2).strength(1).iterations(3))
+    .force("soft", softBoundary)
+    .force("pull", alpha => nodes.forEach(d => {
+      const h = hub.get(d.category);  // read each tick: the ellipses move
+      d.vx += (h.x - d.x) * 0.1 * alpha;
+      d.vy += (h.y - d.y) * 0.1 * alpha;
+    }))
+    .on("tick", () => {
+      delaunay = d3.Delaunay.from(nodes, d => d.x, d => d.y);
+      if (hovered) showTip();
+      link.attr("x1", d => d.source.x).attr("y1", d => d.source.y).attr("x2", d => d.target.x).attr("y2", d => d.target.y);
+      node.attr("cx", d => d.x).attr("cy", d => d.y);
+    });
+
+  // PCA view: each topic is a point; features are its monthly activity values in the lookback window
+  const monthly = d3.rollup(activityRows, v => +v[0].activity, d => d.page, d => d.month);
+  const dot = (a, b) => d3.sum(a, (v, i) => v * b[i]);
+  // PCA over the window ending at month `end`, wrapping cyclically from January back to December
+  function computePca(end, length) {
+    const keys = d3.range(length).map(i => monthKeys[(end - length + 1 + i + 12) % 12]);
+    const X = nodes.map(d => keys.map(k => monthly.get(d.id)?.get(k) || 0));
+    const means = keys.map((k, j) => d3.mean(X, row => row[j]));
+    const Xc = X.map(row => row.map((v, j) => v - means[j]));
+    const C = keys.map((_, i) => keys.map((_, j) => d3.sum(Xc, row => row[i] * row[j]) / (Xc.length - 1)));
+    // power iteration, removing earlier components
+    function component(previous) {
+      let v = keys.map((_, i) => 1 + i / 10);
+      for (let it = 0; it < 500; it++) {
+        let w = C.map(row => dot(row, v));
+        previous.forEach(p => { const proj = dot(w, p); w = w.map((x, i) => x - proj * p[i]); });
+        const norm = Math.hypot(...w);
+        if (norm < 1e-6) return keys.map(() => 0);  // no variance left
+        v = w.map(x => x / norm);
+      }
+      return v;
+    }
+    const pc1 = component([]);
+    // with a single month there is no second component
+    const pc2 = keys.length > 1 ? component([pc1]) : keys.map(() => 0);
+    const total = d3.sum(C, (row, i) => row[i]);
+    const explained = pc => (100 * dot(pc, C.map(row => dot(row, pc))) / total).toFixed(1);
+    return {
+      keys,
+      a: Xc.map(row => dot(row, pc1)),
+      b: Xc.map(row => dot(row, pc2)),
+      explained: [explained(pc1), explained(pc2)]
+    };
+  }
+
+  const pw = 460, ph = 380, pm = {top: 20, right: 20, bottom: 40, left: 55};
+  const sh = 30;  // room for the lookback slider
+  const points = new Map(nodes.map(d => [d.id, {id: d.id, category: d.category, activity: d.activity, a: 0, b: 0}]));
+  const pts = Array.from(points.values());
+  const px = d3.scaleLinear().range([pm.left, pw - pm.right]);
+  const py = d3.scaleLinear().range([ph - pm.bottom, pm.top]);
+  let zx = px, zy = py;  // rescaled by zoom
+
+  // inset flush with the bottom right of the main view; fixed (outside the zoomable group)
+  const psvg = svg.append("g").attr("transform", `translate(${width - pw},${height - ph - sh})`);
+  psvg.append("rect").attr("width", pw).attr("height", ph + sh).attr("fill", "white").attr("stroke", "#999")
+    .style("pointer-events", "all");
+  psvg.append("clipPath").attr("id", "pca-clip").append("rect")
+    .attr("x", pm.left).attr("y", pm.top).attr("width", pw - pm.left - pm.right).attr("height", ph - pm.top - pm.bottom);
+  const xAxis = psvg.append("g").attr("transform", `translate(0,${ph - pm.bottom})`);
+  const yAxis = psvg.append("g").attr("transform", `translate(${pm.left},0)`);
+  const xLabel = psvg.append("text").attr("x", (pm.left + pw - pm.right) / 2).attr("y", ph - 6).attr("text-anchor", "middle").attr("font-size", 12);
+  const yLabel = psvg.append("text").attr("transform", "rotate(-90)").attr("x", -(pm.top + ph - pm.bottom) / 2).attr("y", 14).attr("text-anchor", "middle").attr("font-size", 12);
+  const plot = psvg.append("g").attr("clip-path", "url(#pca-clip)");
+  const pcaLinkG = plot.append("g").attr("stroke", "#999").attr("stroke-opacity", 0.5);
+  const guides = plot.append("g").attr("stroke", "#333").attr("stroke-dasharray", "3,3").style("display", "none");
+  const gx = guides.append("line"), gy = guides.append("line");
+  const dots = plot.append("g").selectAll("circle").data(pts).join("circle")
+    .attr("r", d => radius(d.activity)).attr("fill", d => color(d.category)).attr("stroke", "#fff");
+  const cellG = plot.append("g").attr("fill", "none").style("pointer-events", "all");
+  const ptip = psvg.append("g").style("display", "none").style("pointer-events", "none");
+  const ptr = ptip.append("rect").attr("fill", "white").attr("stroke", "#333").attr("rx", 3).attr("height", 22);
+  const ptt = ptip.append("text").attr("font-size", 12).attr("x", 6).attr("y", 15);
+
+  function snap(d) {
+    dots.attr("r", p => radius(p.activity) + (p === d ? 3 : 0));
+    if (!d) { guides.style("display", "none"); ptip.style("display", "none"); return; }
+    const x = zx(d.a), y = zy(d.b);
+    gx.attr("x1", x).attr("y1", y).attr("x2", x).attr("y2", ph - pm.bottom);
+    gy.attr("x1", x).attr("y1", y).attr("x2", pm.left).attr("y2", y);
+    guides.style("display", null);
+    ptip.style("display", null);
+    ptt.text(d.id.replace(/_/g, " "));
+    const w = ptt.node().getBBox().width + 12;
+    ptr.attr("width", w);
+    ptip.attr("transform", `translate(${Math.max(2, Math.min(pw - w - 2, x - w / 2))},${Math.max(2, y - radius(d.activity) - 29)})`);
+  }
+
+  function positionLinks() {
+    pcaLinkG.selectAll("line")
+      .attr("x1", d => zx(points.get(d.prev).a)).attr("y1", d => zy(points.get(d.prev).b))
+      .attr("x2", d => zx(points.get(d.curr).a)).attr("y2", d => zy(points.get(d.curr).b));
+  }
+
+  // semantic zoom: positions and axes rescale; point sizes and edge widths stay the same
+  function drawPca() {
+    xAxis.call(d3.axisBottom(zx).ticks(5, "~s"));
+    yAxis.call(d3.axisLeft(zy).ticks(5, "~s"));
+    dots.attr("cx", d => zx(d.a)).attr("cy", d => zy(d.b));
+    positionLinks();
+    // Voronoi cells over the points currently in view
+    const visible = pts.filter(d => zx(d.a) >= pm.left && zx(d.a) <= pw - pm.right && zy(d.b) >= pm.top && zy(d.b) <= ph - pm.bottom);
+    const voronoi = d3.Delaunay.from(visible, d => zx(d.a), d => zy(d.b)).voronoi([pm.left, pm.top, pw - pm.right, ph - pm.bottom]);
+    cellG.selectAll("path").data(visible).join("path")
+      .attr("d", (d, i) => voronoi.renderCell(i))
+      .on("mouseenter", (e, d) => snap(d));
+    snap(null);
+  }
+
+  const extent = [[pm.left, pm.top], [pw - pm.right, ph - pm.bottom]];
+  psvg.call(d3.zoom().scaleExtent([1, 40]).extent(extent).translateExtent(extent).on("zoom", e => {
+    zx = e.transform.rescaleX(px);
+    zy = e.transform.rescaleY(py);
+    drawPca();
+  }));
+  // keep hovering in the inset from affecting the main graph
+  psvg.on("mousemove", e => { e.stopPropagation(); hovered = null; showTip(); })
+    .on("mouseleave", () => snap(null));
+
+  // lookback window slider at the bottom of the inset
+  const controls = psvg.append("foreignObject").attr("x", 10).attr("y", ph).attr("width", pw - 20).attr("height", sh - 2);
+  controls.append("xhtml:div").style("display", "flex").style("align-items", "center").style("gap", "8px").style("font-size", "12px")
+    .html(`<span>Lookback:</span><input id="lookback" type="range" min="1" max="12" step="1" value="12" style="flex:1"><span id="lookbackLabel" style="width:150px"></span>`);
+  // dragging the slider must not pan the plot
+  controls.on("mousedown wheel dblclick touchstart", e => e.stopPropagation());
+  let currentMonth = 0;
+
+  // recompute positions for the current month and window length
+  function refreshPca() {
+    const length = +document.getElementById("lookback").value;
+    const res = computePca(currentMonth, length);
+    nodes.forEach((d, i) => {
+      const p = points.get(d.id);
+      // component signs are arbitrary: flip to stay close to the previous layout
+      p.na = res.a[i]; p.nb = res.b[i];
+    });
+    const signA = d3.sum(pts, p => p.a * p.na) < 0 ? -1 : 1;
+    const signB = d3.sum(pts, p => p.b * p.nb) < 0 ? -1 : 1;
+    pts.forEach(p => { p.a = signA * p.na; p.b = signB * p.nb; });
+    px.domain(d3.extent(pts, d => d.a)).nice();
+    py.domain(d3.extent(pts, d => d.b)).nice();
+    const t = d3.zoomTransform(psvg.node());
+    zx = t.rescaleX(px);
+    zy = t.rescaleY(py);
+    xLabel.text(`PC1 (${res.explained[0]}% of variance)`);
+    yLabel.text(`PC2 (${res.explained[1]}% of variance)`);
+    const first = monthNames[monthKeys.indexOf(res.keys[0])], last = monthNames[currentMonth];
+    d3.select("#lookbackLabel").text(`${length} mo (${res.keys.length > 1 ? first + "–" + last : last})`);
+    drawPca();
+  }
+  d3.select("#lookback").on("input", refreshPca);
+
+  function updatePca(key) {
+    pcaLinkG.selectAll("line").data(edgesByMonth.get(key) || []).join("line")
+      .attr("stroke-width", d => thickness(+d.n));
+    positionLinks();
+  }
+
+  // month slider: same nodes, only the edges change
+  function setMonth(i) {
+    d3.select("#monthLabel").text(`${monthNames[i]} ${year}`);
+    const links = linksFor(monthKeys[i]);
+    link = linkG.selectAll("line").data(links).join("line").attr("stroke-width", d => thickness(d.n));
+    sim.force("link").links(links);
+    sim.alpha(0.5).restart();
+    updatePca(monthKeys[i]);
+    currentMonth = i;
+    refreshPca();
+  }
+  d3.select("#slider").on("input", function () { setMonth(+this.value); });
+  setMonth(0);
+
+  const legend = svg.append("g").attr("class", "legend").attr("transform", `translate(${width - 170},20)`);
+  const item = legend.selectAll("g").data(seeds).join("g").attr("transform", (d, i) => `translate(0,${i * 22})`);
+  item.append("rect").attr("width", 14).attr("height", 14).attr("fill", d => color(d));
+  item.append("text").attr("x", 20).attr("y", 12).text(d => d.replace(/_/g, " "));
+});
+</script>
+</body>
+</html>

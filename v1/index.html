@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Activity by Model</title>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 20px; }
+  .legend text { font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="toggle">
+  <label><input type="radio" name="mode" value="month" checked> Months</label>
+  <label><input type="radio" name="mode" value="day"> Days of week</label>
+</div>
+<div style="display:flex; align-items:flex-start;">
+  <div id="chart"></div>
+  <div id="variance"></div>
+</div>
+<div id="peaks" style="display:flex; flex-wrap:wrap; gap:10px;"></div>
+<div id="bars"></div>
+<script>
+const models = ["ChatGPT", "Claude", "Gemini", "Grok", "DeepSeek"];
+const width = 800, height = 600;
+const cx = 300, cy = height / 2, outer = 240, inner = 20;
+const modes = {
+  month: {labels: ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"], key: d => d.getUTCMonth()},
+  day: {labels: ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"], key: d => d.getUTCDay()}
+};
+
+d3.csv("../trends_common_2023-11.csv", d3.autoType).then(raw => {
+  const color = d3.scaleOrdinal().domain(models).range(d3.schemeTableau10);
+  const svg = d3.select("#chart").append("svg").attr("width", width).attr("height", height);
+  const g = svg.append("g").attr("transform", `translate(${cx},${cy})`);
+
+  const legend = svg.append("g").attr("class", "legend").attr("transform", `translate(${cx + outer + 70},${cy - 55})`);
+  const item = legend.selectAll("g").data(models).join("g").attr("transform", (d, i) => `translate(0,${i * 22})`);
+  item.append("rect").attr("width", 14).attr("height", 14).attr("fill", d => color(d));
+  item.append("text").attr("x", 20).attr("y", 12).text(d => d);
+
+  const selected = new Set();
+  let state = null;
+  function toggle(m, remove) {
+    if (remove) selected.delete(m); else selected.add(m);
+    item.select("rect").attr("stroke", d => selected.has(d) ? "#000" : "none").attr("stroke-width", 2);
+    renderBars();
+  }
+  item.style("cursor", "pointer").on("click", (e, d) => toggle(d))
+    .on("mouseenter", function (e, d) { d3.select(this).select("rect").attr("fill", d3.color(color(d)).brighter(0.8)); })
+    .on("mouseleave", function (e, d) { d3.select(this).select("rect").attr("fill", color(d)); });
+
+  function renderBars() {
+    const div = d3.select("#bars");
+    div.selectAll("*").remove();
+    if (!selected.size || !state) return;
+    const sel = models.filter(m => selected.has(m));
+    const bw = 940, bh = 300, bm = {top: 30, right: 150, bottom: 30, left: 50};
+    const x = d3.scalePoint().domain(state.labels).range([bm.left + 20, bw - bm.right - 20]);
+    const chosen = state.series.filter(s => selected.has(s.model));
+    const y = d3.scaleLinear().domain([0, d3.max(chosen, s => d3.max(s.values, v => v.value))]).nice().range([bh - bm.bottom, bm.top]);
+    const sv = div.append("svg").attr("width", bw).attr("height", bh);
+    sv.append("text").attr("x", bm.left).attr("y", 16).attr("font-size", 13).attr("font-weight", "bold").text("Selected models: mean activity");
+    sv.append("g").attr("transform", `translate(0,${bh - bm.bottom})`).call(d3.axisBottom(x));
+    sv.append("g").attr("transform", `translate(${bm.left},0)`).call(d3.axisLeft(y).ticks(5));
+    const ln = d3.line().defined(v => v.value !== null).x(v => x(state.labels[v.i])).y(v => y(v.value));
+    const pts = [];
+    chosen.forEach(s => {
+      sv.append("path").datum(s.values).attr("fill", "none").attr("stroke", color(s.model)).attr("stroke-width", 2).attr("d", ln);
+      s.values.filter(v => v.value !== null).forEach(v => pts.push({model: s.model, label: state.labels[v.i], value: v.value, px: x(state.labels[v.i]), py: y(v.value)}));
+    });
+    const dots = sv.append("g").selectAll("circle").data(pts).join("circle")
+      .attr("r", 3).attr("fill", d => color(d.model)).attr("cx", d => d.px).attr("cy", d => d.py);
+
+    // legend (click removes)
+    const lg = sv.append("g").attr("transform", `translate(${bw - bm.right + 30},${bm.top})`);
+    const li = lg.selectAll("g").data(sel).join("g").attr("transform", (d, i) => `translate(0,${i * 22})`).style("cursor", "pointer")
+      .on("click", (e, d) => toggle(d, true))
+      .on("mouseenter", function (e, d) { d3.select(this).select("rect").attr("fill", d3.color(color(d)).brighter(0.8)); })
+      .on("mouseleave", function (e, d) { d3.select(this).select("rect").attr("fill", color(d)); });
+    li.append("rect").attr("width", 14).attr("height", 14).attr("fill", d => color(d));
+    li.append("text").attr("x", 20).attr("y", 12).attr("font-size", 13).text(d => d);
+
+    // tooltip + voronoi snapping
+    const tip = sv.append("g").style("display", "none").style("pointer-events", "none");
+    const tr = tip.append("rect").attr("fill", "white").attr("stroke", "#333").attr("rx", 3);
+    const tt = tip.append("text").attr("font-size", 12).attr("x", 6).attr("y", 15);
+    const guide = sv.append("g").style("display", "none").style("pointer-events", "none");
+    const gx = guide.append("line").attr("stroke-dasharray", "3,3").attr("stroke-width", 1.5);
+    const gy = guide.append("line").attr("stroke-dasharray", "3,3").attr("stroke-width", 1.5);
+    const voronoi = d3.Delaunay.from(pts, d => d.px, d => d.py).voronoi([0, 0, bw - bm.right + 10, bh]);
+    sv.append("g").selectAll("path").data(pts).join("path")
+      .attr("d", (d, i) => voronoi.renderCell(i)).attr("fill", "none").style("pointer-events", "all")
+      .on("mouseenter", function (e, d) {
+        dots.attr("r", p => p === d ? 5 : 3);
+        tip.style("display", null);
+        tt.text(`${d.model} ${d.label}: ${d.value.toFixed(2)}`);
+        const w = tt.node().getBBox().width + 12;
+        gx.attr("x1", d.px).attr("y1", d.py).attr("x2", d.px).attr("y2", bh - bm.bottom).attr("stroke", color(d.model));
+        gy.attr("x1", d.px).attr("y1", d.py).attr("x2", bm.left).attr("y2", d.py).attr("stroke", color(d.model));
+        guide.style("display", null);
+        tr.attr("width", w).attr("height", 22);
+        const tx = Math.min(d.px - w / 2, bw - w - 2);
+        tip.attr("transform", `translate(${Math.max(2, tx)},${d.py - 32})`).style("display", null);
+      })
+      .on("mouseleave", () => { dots.attr("r", 3); tip.style("display", "none"); guide.style("display", "none"); });
+  }
+
+  function render(mode) {
+    const {labels, key} = modes[mode];
+    const n = labels.length;
+    g.selectAll("*").remove();
+
+    const byKey = d3.rollup(raw, v => Object.fromEntries(models.map(m => [m, d3.mean(v, d => d[m])])), d => key(new Date(d.Week)));
+    const series = models.map(m => ({
+      model: m,
+      values: labels.map((name, i) => ({i, value: byKey.has(i) ? byKey.get(i)[m] : null}))
+    }));
+
+    state = {labels, series};
+    // first label at the top, clockwise
+    const angle = i => i / n * 2 * Math.PI;
+    const r = d3.scaleLinear().domain([0, d3.max(series, s => d3.max(s.values, v => v.value))]).nice().range([inner, outer]);
+
+    const ticks = r.ticks(5);
+    g.selectAll(".ring").data(ticks).join("circle")
+      .attr("fill", "none").attr("stroke", "#ddd").attr("r", d => r(d));
+    g.selectAll(".ringlabel").data(ticks).join("text")
+      .attr("x", 4).attr("y", d => -r(d)).attr("font-size", 10).attr("fill", "#666").text(d => d);
+
+    labels.forEach((name, i) => {
+      const a = angle(i);
+      g.append("line").attr("stroke", "#eee")
+        .attr("x1", 0).attr("y1", 0)
+        .attr("x2", Math.sin(a) * outer).attr("y2", -Math.cos(a) * outer);
+      g.append("text").attr("text-anchor", "middle").attr("dominant-baseline", "middle").attr("font-size", 12)
+        .attr("x", Math.sin(a) * (outer + 16)).attr("y", -Math.cos(a) * (outer + 16)).text(name);
+    });
+
+    const area = d3.areaRadial().defined(d => d.value !== null)
+      .angle(d => angle(d.i)).innerRadius(r(0)).outerRadius(d => r(d.value)).curve(d3.curveLinearClosed);
+    // draw series with the largest mean first so smaller ones sit on top
+    const drawOrder = series.slice().sort((a, b) => d3.mean(b.values, v => v.value) - d3.mean(a.values, v => v.value));
+    g.selectAll(".area").data(drawOrder).join("path")
+      .attr("fill", d => color(d.model)).attr("stroke", d => color(d.model)).attr("stroke-width", 2)
+      .attr("d", d => area(d.values))
+      .style("cursor", "pointer").on("click", (e, d) => toggle(d.model))
+      .on("mouseenter", function (e, d) { d3.select(this).attr("fill", d3.color(color(d.model)).brighter(0.8)).attr("stroke", d3.color(color(d.model)).brighter(0.8)); })
+      .on("mouseleave", function (e, d) { d3.select(this).attr("fill", color(d.model)).attr("stroke", color(d.model)); });
+
+    // markers so isolated points (no neighbors) are visible
+    drawOrder.forEach(s => {
+      g.append("g").selectAll("circle").data(s.values.filter(v => v.value !== null)).join("circle")
+        .attr("r", 3).attr("fill", color(s.model))
+        .attr("cx", d => Math.sin(angle(d.i)) * r(d.value))
+        .attr("cy", d => -Math.cos(angle(d.i)) * r(d.value));
+    });
+
+    // Variance view: variance across models of each category's mean value
+    const vd = labels.map((name, i) => ({i, value: byKey.has(i) ? d3.variance(models, m => byKey.get(i)[m]) : null}));
+    const vr = d3.scaleLinear().domain([0, d3.max(vd, d => d.value)]).nice().range([inner, outer]);
+    d3.select("#variance").selectAll("*").remove();
+    const vsvg = d3.select("#variance").append("svg").attr("width", width).attr("height", height);
+    const vg = vsvg.append("g").attr("transform", `translate(${cx},${cy})`);
+    vsvg.append("text").attr("x", cx).attr("y", 14).attr("text-anchor", "middle").attr("font-size", 13).attr("font-weight", "bold").text("Variance across models");
+    const vt = vr.ticks(5);
+    vg.selectAll(".ring").data(vt).join("circle").attr("fill", "none").attr("stroke", "#ddd").attr("r", d => vr(d));
+    vg.selectAll(".ringlabel").data(vt).join("text").attr("x", 4).attr("y", d => -vr(d)).attr("font-size", 10).attr("fill", "#666").text(d => d);
+    labels.forEach((name, i) => {
+      const a = angle(i);
+      vg.append("line").attr("stroke", "#eee")
+        .attr("x1", 0).attr("y1", 0).attr("x2", Math.sin(a) * outer).attr("y2", -Math.cos(a) * outer);
+      vg.append("text").attr("text-anchor", "middle").attr("dominant-baseline", "middle").attr("font-size", 12)
+        .attr("x", Math.sin(a) * (outer + 16)).attr("y", -Math.cos(a) * (outer + 16)).text(name);
+    });
+    vg.append("path").datum(vd).attr("fill", "green").attr("stroke", "green").attr("stroke-width", 2)
+      .attr("d", d3.areaRadial().defined(d => d.value !== null).angle(d => angle(d.i)).innerRadius(vr(0)).outerRadius(d => vr(d.value)).curve(d3.curveLinearClosed));
+    vg.selectAll(".pt").data(vd.filter(d => d.value !== null)).join("circle").attr("r", 3).attr("fill", "green")
+      .attr("cx", d => Math.sin(angle(d.i)) * vr(d.value)).attr("cy", d => -Math.cos(angle(d.i)) * vr(d.value));
+    renderBars();
+  }
+
+  d3.selectAll("input[name=mode]").on("change", function () { render(this.value); });
+  render("month");
+
+  // Peak views: per model, zoom on the highest weekly value (mean across states)
+  const weekly = d3.rollups(raw, v => Object.fromEntries(models.map(m => [m, d3.mean(v, d => d[m])])), d => +d.Week)
+    .sort((a, b) => a[0] - b[0]);
+  const pw = 250, ph = 170, pm = {top: 28, right: 10, bottom: 28, left: 34};
+  const halfWindow = 6;
+  models.forEach(m => {
+    const pts = weekly.map(([t, v]) => ({date: new Date(t), value: v[m]}));
+    const pk = d3.maxIndex(pts, d => d.value);
+    const win = pts.map((p, i) => ({...p, off: i - pk})).filter(p => Math.abs(p.off) <= halfWindow);
+    const x = d3.scaleLinear().domain([-halfWindow, halfWindow]).range([pm.left, pw - pm.right]);
+    const y = d3.scaleLinear().domain([0, d3.max(win, d => d.value)]).nice().range([ph - pm.bottom, pm.top]);
+    const sv = d3.select("#peaks").append("svg").attr("width", pw).attr("height", ph);
+    sv.append("text").attr("x", pm.left).attr("y", 14).attr("font-size", 12).attr("font-weight", "bold")
+      .text(`${m}: peak ${d3.utcFormat("%Y-%m-%d")(pts[pk].date)} (${pts[pk].value.toFixed(1)})`);
+    sv.append("g").attr("transform", `translate(0,${ph - pm.bottom})`).call(d3.axisBottom(x).tickValues(d3.range(-halfWindow, halfWindow + 1, 3)).tickFormat(d => d === 0 ? "peak" : (d > 0 ? "+" : "") + d + "w"));
+    sv.append("g").attr("transform", `translate(${pm.left},0)`).call(d3.axisLeft(y).ticks(4));
+    sv.append("path").datum(win).attr("fill", "none").attr("stroke", color(m)).attr("stroke-width", 2)
+      .attr("d", d3.line().x(d => x(d.off)).y(d => y(d.value)));
+    sv.append("circle").attr("r", 4).attr("fill", color(m)).attr("cx", x(0)).attr("cy", y(pts[pk].value));
+  });
+});
+</script>
+</body>
+</html>
